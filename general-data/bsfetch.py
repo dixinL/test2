@@ -6,9 +6,15 @@
 - 复权因子:                          query_adjust_factor
 - 季频财务:                          query_profit_data / query_growth_data /
                                      query_balance_data
+
+baostock 客户端自带两个坑：内部 socket 无超时（服务器无响应时无限挂死，
+实测会卡死在 logout 的 recv 上）、login 失败不抛错且把未连接 socket 塞进
+context（后续查询全部 10002007 网络接收错误）。
+本模块统一兜底：进程级 socket 默认超时 + 带验证的重登录 _ensure_login()。
 """
 from __future__ import annotations
 
+import socket
 import time
 from datetime import date
 from typing import Optional
@@ -17,11 +23,43 @@ import leadersdb
 
 try:
     import baostock as bs
+    import baostock.common.context as _bsctx
 except ImportError as exc:
     raise SystemExit('缺少依赖 baostock，请先 pip install baostock') from exc
 
 FETCH_MAX_RETRY = 3
 FETCH_RETRY_BACKOFF = 2.0
+SOCKET_TIMEOUT = 15.0       # 单次 connect/recv 上限：服务器无响应时快速失败而非挂死
+LOGIN_MAX_RETRY = 3
+LOGIN_RETRY_BACKOFF = 3.0
+
+# baostock 内部 socket 未设超时，connect/recv 都可能无限阻塞（实测 login/query
+# 成功后挂死在 logout 的 recv 上）；用进程级默认超时兜底，须在首次 login 前生效。
+socket.setdefaulttimeout(SOCKET_TIMEOUT)
+
+
+def _ensure_login() -> None:
+    """带验证的重登录：error_code=='0' 才算成功；全部失败抛 RuntimeError。
+
+    baostock 的 login 失败时不抛异常，还会把未连接的 socket 塞进 context，
+    不校验返回值的话后续所有查询都会以 10002007（网络接收错误）失败。"""
+    last_err = None
+    for attempt in range(1, LOGIN_MAX_RETRY + 1):
+        try:
+            rs = bs.login()
+            if rs.error_code == '0':
+                sk = getattr(_bsctx, 'default_socket', None)
+                if sk is not None:
+                    sk.settimeout(SOCKET_TIMEOUT)
+                return
+            last_err = RuntimeError('baostock 登录错误 {}: {}'.format(
+                rs.error_code, rs.error_msg))
+        except Exception as err:
+            last_err = err
+        if attempt < LOGIN_MAX_RETRY:
+            time.sleep(LOGIN_RETRY_BACKOFF * attempt)
+    raise RuntimeError('baostock 登录失败（重试 {} 次）: {}'.format(
+        LOGIN_MAX_RETRY, last_err))
 
 DAILY_FIELDS = (
     'date,code,open,high,low,close,preclose,volume,amount,'
@@ -61,7 +99,7 @@ def _query(fn, *args, **kwargs):
             last_err = err
             if attempt < FETCH_MAX_RETRY:
                 time.sleep(FETCH_RETRY_BACKOFF * attempt)
-                bs.login()
+                _ensure_login()
     raise RuntimeError('baostock 查询失败（重试 {} 次）: {}'.format(
         FETCH_MAX_RETRY, last_err))
 

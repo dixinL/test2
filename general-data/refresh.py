@@ -12,13 +12,18 @@
     python refresh.py --limit 3              # 只处理前 N 只（调试/小样本验证）
     python refresh.py --purge                 # 清除 5 年窗口外行情并 VACUUM
     python refresh.py --stats                # 只打印各表覆盖情况，不刷新
+    python refresh.py --retry-failed         # 补跑上次失败的段（CI 检测标记后调用）
 
 写入全部幂等：daily/adjust_factor 历史行永不重写（存不复权价，除权只进因子
 表）；financial 主键冲突覆盖（重述以最新为准）。重复运行"新增 0 行"即就绪。
+
+刷新失败时写 .refresh_failed 标记（不入库）；CI 在刷新步骤后检测到标记会
+等待 240s 调 --retry-failed 补跑，全部成功后自动清除标记。
 """
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from datetime import date
@@ -32,6 +37,11 @@ FULL_START = '2020-01-01'          # daily 首灌起点
 FULL_FIN_YEAR, FULL_FIN_QUARTER = 2020, 1   # 财报首灌起点
 INDEX_CODE = 'sh.000001'           # 上证综指（大盘环境判定用）
 RETAIN_YEARS = 5                   # 滚动保留窗口（--purge 清除窗口外行情）
+MAX_CONSECUTIVE_FAIL = 5           # 连续失败达到该数视为连接已死，熔断中止本段
+FAILED_MARKER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             '.refresh_failed')
+
+_conn_dead = False                 # baostock 连接疑似中断（熔断后置位，跳过后续段）
 
 
 def current_quarter(today: date) -> tuple[int, int]:
@@ -54,9 +64,16 @@ def refresh_daily(conn, leaders, since=None) -> dict:
     """逐股增量拉日线：从库内 max_date+1（空则 2020-01-01）拉到今天。
     since 给定时强制回填起点（幂等补缺，已有行不重写）。
     返回 {'ok': n, 'failed': n, 'inserted': n}。"""
+    global _conn_dead
     today = date.today().isoformat()
     ok = failed = inserted = 0
+    consecutive = 0
     for it in leaders:
+        if consecutive >= MAX_CONSECUTIVE_FAIL:
+            _conn_dead = True
+            print('[refresh] [FATAL] 连续 {} 只查询失败，疑似 baostock 连接中断，中止 daily'.format(
+                consecutive))
+            break
         code = it['code']
         max_d = leadersdb.get_max_trade_date(conn, code)
         if since:
@@ -72,10 +89,12 @@ def refresh_daily(conn, leaders, since=None) -> dict:
             n = leadersdb.upsert_daily_rows(conn, rows)
             inserted += n
             ok += 1
+            consecutive = 0
             print('  [{}] {} {}: {} 行, 新增 {}'.format(
                 mode, code, it['name'], len(rows), n))
         except Exception as err:
             failed += 1
+            consecutive += 1
             print('  [WARN] {} {}: {}'.format(code, it['name'], err))
     print('[refresh] daily: 成功 {} · 失败 {} · 新增 {} 行'.format(
         ok, failed, inserted))
@@ -84,12 +103,24 @@ def refresh_daily(conn, leaders, since=None) -> dict:
 
 def refresh_adjust_factors(conn, leaders) -> int:
     """逐股拉全量复权因子（每股十几条，代价小），INSERT OR IGNORE。"""
+    global _conn_dead
+    if _conn_dead:
+        print('[refresh] 连接已中断，跳过 adjust_factor')
+        return 0
     inserted = 0
+    consecutive = 0
     for it in leaders:
+        if consecutive >= MAX_CONSECUTIVE_FAIL:
+            _conn_dead = True
+            print('[refresh] [FATAL] 因子连续 {} 只失败，疑似连接中断，中止 adjust_factor'.format(
+                consecutive))
+            break
         try:
             rows = bsfetch.fetch_adjust_factor(it['code'], it['exchange'])
             inserted += leadersdb.upsert_adjust_factors(conn, rows)
+            consecutive = 0
         except Exception as err:
+            consecutive += 1
             print('  [WARN] 因子 {} {}: {}'.format(it['code'], it['name'], err))
     print('[refresh] adjust_factor: 新增 {} 行'.format(inserted))
     return inserted
@@ -101,9 +132,19 @@ def refresh_financial(conn, leaders, since=None, recent_quarters=2) -> dict:
     起点 = since / 库内 max_quarter 的下一季 / 近 recent_quarters 季（空库时）。
     返回 {'ok': n, 'failed': n, 'upserted': n}。
     """
+    global _conn_dead
+    if _conn_dead:
+        print('[refresh] 连接已中断，跳过 financial')
+        return {'ok': 0, 'failed': 0, 'upserted': 0}
     cy, cq = current_quarter(date.today())
     ok = failed = upserted = 0
+    consecutive = 0
     for it in leaders:
+        if consecutive >= MAX_CONSECUTIVE_FAIL:
+            _conn_dead = True
+            print('[refresh] [FATAL] 财务连续 {} 季失败，疑似连接中断，中止 financial'.format(
+                consecutive))
+            break
         code = it['code']
         max_q = leadersdb.get_max_quarter(conn, code)
         if since:
@@ -122,8 +163,10 @@ def refresh_financial(conn, leaders, since=None, recent_quarters=2) -> dict:
                 if row is not None:
                     upserted += leadersdb.upsert_financial_rows(conn, [row])
                 ok += 1
+                consecutive = 0
             except Exception as err:
                 failed += 1
+                consecutive += 1
                 print('  [WARN] 财务 {} {}Q{}: {}'.format(code, y, q, err))
             y, q = next_quarter(y, q)
     print('[refresh] financial: 查询 {} 季 · 失败 {} · 新增/更新 {} 行'.format(
@@ -154,6 +197,9 @@ def purge_old_data(conn, today: date) -> int:
 def refresh_index(conn) -> int:
     """上证综指日线增量刷新：从库内 max_date+1 拉到今天，INSERT OR IGNORE。
     返回新增行数。"""
+    if _conn_dead:
+        print('[refresh] 连接已中断，跳过 index_daily')
+        return 0
     today = date.today().isoformat()
     max_d = leadersdb.get_index_max_date(conn, INDEX_CODE)
     if max_d:
@@ -198,6 +244,70 @@ def show_stats(conn) -> int:
     return 0
 
 
+def _read_failed_marker() -> list:
+    """读失败标记（utf-8-sig 兼容手工创建的带 BOM 文件），返回段名列表。"""
+    if not os.path.exists(FAILED_MARKER):
+        return []
+    with open(FAILED_MARKER, 'r', encoding='utf-8-sig') as f:
+        return [x.strip().lstrip('\ufeff') for x in f if x.strip()]
+
+
+def _mark_failed(section: str) -> None:
+    """把失败段去重追加进标记文件，供 CI 补跑步骤检测。"""
+    existing = _read_failed_marker()
+    if section not in existing:
+        existing.append(section)
+    with open(FAILED_MARKER, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(existing) + '\n')
+    print('[refresh] [MARK] {} 刷新失败，已写标记待补跑'.format(section))
+
+
+def retry_failed(conn, leaders) -> int:
+    """补跑上次失败的段（全部幂等增量），成功即清除，仍有失败保留标记。"""
+    sections = _read_failed_marker()
+    if not sections:
+        print('[retry] 无失败标记，无需补跑')
+        return 0
+    print('[retry] 补跑失败段: {}'.format(', '.join(sections)))
+    try:
+        bsfetch._ensure_login()
+    except Exception as err:
+        print('[retry] [WARN] 补跑登录失败，保留标记: {}'.format(err))
+        return 0
+    remaining = []
+    for sec in sections:
+        try:
+            if _conn_dead:
+                raise RuntimeError('baostock 连接中断，终止补跑')
+            if sec == 'daily':
+                st = refresh_daily(conn, leaders)
+                refresh_adjust_factors(conn, leaders)
+                if st['failed'] >= 3:
+                    raise RuntimeError('daily 仍有 {} 只失败'.format(st['failed']))
+            elif sec == 'financial':
+                st = refresh_financial(conn, leaders)
+                if st['failed'] >= 3:
+                    raise RuntimeError('financial 仍有 {} 季失败'.format(st['failed']))
+            elif sec == 'index':
+                refresh_index(conn)
+            else:
+                print('[retry] 未知段 {}，原样保留'.format(sec))
+                remaining.append(sec)
+                continue
+            print('[retry] {} 补跑完成'.format(sec))
+        except Exception as err:
+            print('[retry] [WARN] {} 补跑失败: {}'.format(sec, err))
+            remaining.append(sec)
+    if remaining:
+        with open(FAILED_MARKER, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(remaining) + '\n')
+        print('[retry] {} 段仍失败，保留标记'.format(len(remaining)))
+    else:
+        os.remove(FAILED_MARKER)
+        print('[retry] 全部补跑成功，标记已清除')
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description='general-data 基础数据统一刷新')
     parser.add_argument('--full', action='store_true',
@@ -218,13 +328,13 @@ def main() -> int:
                         help='清除 {} 年滚动窗口外的行情数据并 VACUUM（CI 每年 5 月 1 日执行）'.format(RETAIN_YEARS))
     parser.add_argument('--stats', action='store_true',
                         help='只打印各表覆盖情况，不刷新')
+    parser.add_argument('--retry-failed', action='store_true',
+                        help='补跑上次刷新失败的段（CI 检测到 .refresh_failed 后调用）')
     args = parser.parse_args()
 
     t0 = time.time()
     conn = leadersdb.connect()
     leadersdb.init_schema(conn)
-
-    bs.login()  # 忽略输出；_query 内部有失败重登兜底
 
     if args.stats:
         rc = show_stats(conn)
@@ -243,18 +353,49 @@ def main() -> int:
         print('[refresh] [ERROR] 龙头维表为空，无法继续')
         return 1
 
-    refresh_daily(conn, leaders, since=args.daily_since)
+    if args.retry_failed:
+        rc = retry_failed(conn, leaders)
+        conn.close()
+        return rc
+
+    # 初始登录带验证：登录不通就快速终止（否则 308 只逐只重试会拖满 workflow 超时）
+    try:
+        bsfetch._ensure_login()
+    except RuntimeError as err:
+        print('[refresh] [FATAL] baostock 登录失败，跳过本次全部刷新段: {}'.format(err))
+        for sec in ('daily', 'financial', 'index'):
+            _mark_failed(sec)
+        conn.close()
+        print('[refresh] 已写失败标记，等待 CI 补跑；用时 {:.1f}s'.format(time.time() - t0))
+        return 0
+
+    st_daily = refresh_daily(conn, leaders, since=args.daily_since)
     refresh_adjust_factors(conn, leaders)
 
+    st_fin = {'ok': 0, 'failed': 0, 'upserted': 0}
     if not args.no_financial:
         since = None
         if args.financial_since:
             since = parse_quarter(args.financial_since)
         elif args.full:
             since = (FULL_FIN_YEAR, FULL_FIN_QUARTER)
-        refresh_financial(conn, leaders, since=since)
+        st_fin = refresh_financial(conn, leaders, since=since)
 
-    refresh_index(conn)
+    try:
+        refresh_index(conn)
+    except Exception as err:
+        print('[refresh] [WARN] index 刷新失败: {}'.format(err))
+        _mark_failed('index')
+
+    # —— 统一写失败标记（CI 补跑兜底；_mark_failed 自带去重） ——
+    if _conn_dead:
+        for sec in ('daily', 'financial', 'index'):
+            _mark_failed(sec)
+    else:
+        if st_daily['failed'] >= 3:
+            _mark_failed('daily')
+        if st_fin['failed'] >= 3:
+            _mark_failed('financial')
 
     if not args.no_margin:
         refresh_margin(conn, since=args.margin_since)
@@ -263,7 +404,8 @@ def main() -> int:
         purge_old_data(conn, date.today())
 
     conn.close()
-    bs.logout()
+    if not _conn_dead:
+        bs.logout()
     print('[refresh] 完成，用时 {:.1f}s'.format(time.time() - t0))
     return 0
 

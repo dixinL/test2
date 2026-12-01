@@ -5,4 +5,6 @@
 # 避免每日全量重建 baostock 历史）
 general-data/env/
 general-data/*.db-journal
+# 刷新失败标记（CI 补跑用的工作区状态，不入库）
+general-data/.refresh_failed
 __pycache__/

@@ -3,8 +3,8 @@ on:
   push:
     branches: [main]
   schedule:
-    # 北京时间每天早上3点 = UTC 19:00（前一天），晚于 test1 的 2:00 环境快照，留 1 小时余量
-    - cron: "0 19 * * *"
+    # 北京时间每天早上1点 = UTC 17:00（当天），晚于 test1 的 0:00 环境快照，留 1 小时余量
+    - cron: "0 17 * * *"
   workflow_dispatch:
 
 permissions:
@@ -39,6 +39,18 @@ jobs:
           PURGE=""
           if [ "$(date +%-m)" = "5" ] && [ "$(date +%-d)" = "1" ]; then PURGE="--purge"; fi
           python refresh.py $PURGE
+
+      - name: 刷新失败补跑（baostock 短暂不可用兜底）
+        working-directory: general-data
+        run: |
+          if [ -f .refresh_failed ]; then
+            echo "[retry] 检测到刷新失败标记: $(tr '\n' ' ' < .refresh_failed)"
+            echo "[retry] 等待 240s 后补跑..."
+            sleep 240
+            python refresh.py --retry-failed
+          else
+            echo "[retry] 无失败标记，跳过补跑"
+          fi
 
       - name: 拉取 test1 环境快照（增量）
         working-directory: general-data
