@@ -38,6 +38,7 @@ FULL_FIN_YEAR, FULL_FIN_QUARTER = 2020, 1   # 财报首灌起点
 INDEX_CODE = 'sh.000001'           # 上证综指（大盘环境判定用）
 RETAIN_YEARS = 5                   # 滚动保留窗口（--purge 清除窗口外行情）
 MAX_CONSECUTIVE_FAIL = 5           # 连续失败达到该数视为连接已死，熔断中止本段
+PRICE_SLEEP = 1.0                  # 逐股拉取间隔（秒），降低 baostock 连发压力
 FAILED_MARKER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              '.refresh_failed')
 
@@ -66,9 +67,11 @@ def refresh_daily(conn, leaders, since=None) -> dict:
     返回 {'ok': n, 'failed': n, 'inserted': n}。"""
     global _conn_dead
     today = date.today().isoformat()
-    ok = failed = inserted = 0
+    ok = failed = inserted = skipped = 0
     consecutive = 0
-    for it in leaders:
+    for i, it in enumerate(leaders):
+        if i:
+            time.sleep(PRICE_SLEEP)
         if consecutive >= MAX_CONSECUTIVE_FAIL:
             _conn_dead = True
             print('[refresh] [FATAL] 连续 {} 只查询失败，疑似 baostock 连接中断，中止 daily'.format(
@@ -81,6 +84,10 @@ def refresh_daily(conn, leaders, since=None) -> dict:
         elif max_d:
             y, m, d = (int(x) for x in max_d.split('-'))
             start = date.fromordinal(date(y, m, d).toordinal() + 1).isoformat()
+            if start > today:
+                skipped += 1        # 库内已是最新交易日（当天已刷过），直接跳过
+                consecutive = 0
+                continue
             mode = '增量'
         else:
             start, mode = FULL_START, '首灌'
@@ -96,9 +103,9 @@ def refresh_daily(conn, leaders, since=None) -> dict:
             failed += 1
             consecutive += 1
             print('  [WARN] {} {}: {}'.format(code, it['name'], err))
-    print('[refresh] daily: 成功 {} · 失败 {} · 新增 {} 行'.format(
-        ok, failed, inserted))
-    return {'ok': ok, 'failed': failed, 'inserted': inserted}
+    print('[refresh] daily: 成功 {} · 失败 {} · 跳过 {} · 新增 {} 行'.format(
+        ok, failed, skipped, inserted))
+    return {'ok': ok, 'failed': failed, 'inserted': inserted, 'skipped': skipped}
 
 
 def refresh_adjust_factors(conn, leaders) -> int:
@@ -109,7 +116,9 @@ def refresh_adjust_factors(conn, leaders) -> int:
         return 0
     inserted = 0
     consecutive = 0
-    for it in leaders:
+    for i, it in enumerate(leaders):
+        if i:
+            time.sleep(PRICE_SLEEP)
         if consecutive >= MAX_CONSECUTIVE_FAIL:
             _conn_dead = True
             print('[refresh] [FATAL] 因子连续 {} 只失败，疑似连接中断，中止 adjust_factor'.format(
@@ -139,7 +148,7 @@ def refresh_financial(conn, leaders, since=None, recent_quarters=2) -> dict:
     cy, cq = current_quarter(date.today())
     ok = failed = upserted = 0
     consecutive = 0
-    for it in leaders:
+    for i, it in enumerate(leaders):
         if consecutive >= MAX_CONSECUTIVE_FAIL:
             _conn_dead = True
             print('[refresh] [FATAL] 财务连续 {} 季失败，疑似连接中断，中止 financial'.format(
@@ -157,6 +166,8 @@ def refresh_financial(conn, leaders, since=None, recent_quarters=2) -> dict:
             y, q = (idx - 1) // 4 + 1, (idx - 1) % 4 + 1
         if max_q and (y, q) > (cy, cq):
             continue  # 已是最新
+        if i:
+            time.sleep(PRICE_SLEEP)
         while (y, q) <= (cy, cq):
             try:
                 row = bsfetch.fetch_financial(code, it['exchange'], y, q)

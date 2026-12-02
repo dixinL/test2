@@ -89,15 +89,19 @@ def _query(fn, *args, **kwargs):
         try:
             rs = fn(*args, **kwargs)
             if rs.error_code != '0':
-                raise RuntimeError('baostock 错误 {}: {}'.format(
+                err = RuntimeError('baostock 错误 {}: {}'.format(
                     rs.error_code, rs.error_msg))
+                # 10004xxx 为参数/数据类错误（如起始日期大于终止日期），重试无意义
+                if rs.error_code.startswith('10004'):
+                    err.fatal = True
+                raise err
             rows = []
             while rs.next():
                 rows.append(rs.get_row_data())
             return rows, rs.fields
         except Exception as err:
             last_err = err
-            if attempt < FETCH_MAX_RETRY:
+            if attempt < FETCH_MAX_RETRY and not getattr(err, 'fatal', False):
                 time.sleep(FETCH_RETRY_BACKOFF * attempt)
                 _ensure_login()
     raise RuntimeError('baostock 查询失败（重试 {} 次）: {}'.format(
