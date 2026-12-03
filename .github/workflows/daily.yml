@@ -62,7 +62,7 @@ jobs:
         working-directory: rightside
         run: python run.py
 
-      - name: 生成总览并分发（RSS + WxPusher 推送）
+      - name: 生成总览并推送（WxPusher）
         working-directory: analysis-hub
         env:
           WXPUSHER_APP_TOKEN: ${{ secrets.WXPUSHER_APP_TOKEN }}
