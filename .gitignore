@@ -1,10 +1,11 @@
 # test2 数据/缓存不入库：
-# - general-data/env/ 为 test1 快照的下载缓存（可随时重建）
 # - rightside/report/ 由 CI 生成并提交，本地重跑会覆盖
 # leaders.db 已入库（2026-10-22 决策：83MB < GitHub 100MB 上限，CI 检出后增量刷新，
 # 避免每日全量重建 baostock 历史）
-general-data/env/
+# general-data/env/ 已入库（2026-12-03 决策：本地 git pull 即得快照，无需手动跑
+# envfetch；envfetch 每次运行修剪为最新 60 个交易日，404 的 missing 标记不入库）
 general-data/*.db-journal
+general-data/env/.missing_*
 # 刷新失败标记（CI 补跑用的工作区状态，不入库）
 general-data/.refresh_failed
 __pycache__/

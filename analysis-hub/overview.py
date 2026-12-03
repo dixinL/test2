@@ -131,6 +131,38 @@ def _collect(target, day):
     return details
 
 
+def _collect_vetoed(target, vetoed):
+    """对"环境否决候选"现算现收与距MA20（数量少）。
+
+    out[code] = (现收, 距MA20, note)。"""
+    env_date, _market, industries = rightside_db.load_env(target)
+    trend_date, trends = rightside_db.load_trend(target)
+    conn = leadersdb.connect()
+    env_bundle = {'env_date': env_date, 'market': _market,
+                  'industries': industries, 'trend_date': trend_date,
+                  'trends': trends,
+                  'margin': rightside_db.load_margin(conn, target)}
+    out = {}
+    try:
+        for code, name, sw2, note in vetoed:
+            try:
+                ctx = rightside.build_context(
+                    conn, code, sw2, target, env_bundle)
+                if ctx.get('status_ok') is False:
+                    out[code] = ('-', '-', note)
+                    continue
+                i = ctx['i']
+                close = ctx['close'][i]
+                ma20 = ctx['ma20'][i]
+                d_ma = '{:+.1%}'.format(close / ma20 - 1) if ma20 else '-'
+                out[code] = ('{:.2f}'.format(close), d_ma, note)
+            except Exception:
+                out[code] = ('-', '-', note)
+    finally:
+        conn.close()
+    return out
+
+
 def _rightside_section(target, lines):
     day = states.load_day(target)
     lines += ['## 个股右侧判定 (rightside)', '']
@@ -181,6 +213,21 @@ def _rightside_section(target, lines):
                       '价 ' + spark,
                       '量 ' + vspark,
                       '```', '']
+
+    # 板块环境未确认：价格面弱档全过、仅 E1/E2 未达标（run.py 持久化于 env_vetoed.csv）
+    vetoed = states.load_vetoed(target)
+    if vetoed:
+        vd = _collect_vetoed(target, vetoed)
+        lines += ['### 板块环境未确认（{} 只）'.format(len(vetoed)), '',
+                  '> 价格面弱档 5 关全过、仅板块宽度/拥挤度未达标；四态仍计左侧，'
+                  '环境修复后第一批转入弱右侧观察（详见 rightside/规则.md）。', '',
+                  '| 代码 | 名称 | 申万二级 | 现收 | 距MA20 | 未达标环境项 |',
+                  '|---|---|---|---|---|---|']
+        for code, name, sw2, note in vetoed:
+            close, d_ma, _ = vd.get(code, ('-', '-', note))
+            lines.append('| {} | {} | {} | {} | {} | {} |'.format(
+                code, name, sw2, close, d_ma, note or '-'))
+        lines.append('')
     lines += ['> 注：现收/MA20 为前复权口径；个股图为近30日色块曲线（8 档，每日 1 格，'
               '价/量各自相对窗口内自身区间归一，左旧右新）；距60日高=现收相对近60日最高价偏离（回撤深度），'
               '距MA20=现收相对 20 日均线偏离；辅助信号 = MACD死叉/OBV背离/涨时缩量（仅展示，不参与判定，'

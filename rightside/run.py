@@ -75,6 +75,7 @@ def run_all(conn, target: str) -> int:
     leaders = [l for l in db.load_leaders(conn)
                if l['exchange'] in ('SH', 'SZ')]
     rows, unmatched, starts = [], set(), {}
+    env_vetoed = []   # 环境否决候选：价格面弱档全过、仅 E1/E2 明确 ❌（仅展示，不改四态）
     for l in leaders:
         ctx = rightside.build_context(conn, l['code'], l['sw2'], target, env_bundle)
         if ctx.get('status_ok') is False:
@@ -103,6 +104,14 @@ def run_all(conn, target: str) -> int:
                 sd, days, bounded = rightside.state_start_real(ctx, state)
                 starts[l['code']] = rightside.fmt_start(sd, days, bounded)
         rows.append((l['code'], l['name'], l['sw2'] or '', state, note, aux))
+        # 展示层增补：价格面 5 关（P1/P2/M1/M2/V1）全过、E1/E2 任一明确 ❌。
+        # ❓（环境快照缺失）不算——那类已走"价格达标(环境缺失)"分支。
+        if state == '左侧' and all(
+                (results.get(c) or {}).get('ok') is True
+                for c in ('P1', 'P2', 'M1', 'M2', 'V1')) and any(
+                (results.get(c) or {}).get('ok') is False
+                for c in ('E1', 'E2')):
+            env_vetoed.append((l['code'], l['name'], l['sw2'] or '', note))
 
     # 控制台摘要
     print('\n[rightside] === 判定摘要 (共 {} 只) ==='.format(len(rows)))
@@ -113,14 +122,18 @@ def run_all(conn, target: str) -> int:
     # 状态日期持久化：按判定日幂等重写 CSV（每日观察记录，供总览/跨日统计）
     states.save_states(
         target, [(r[0], r[1], r[2], r[3]) for r in rows])
+    states.save_vetoed(target, env_vetoed)
+    if env_vetoed:
+        print('[rightside] 环境否决候选 {} 只（报告单列展示，四态不变）'.format(
+            len(env_vetoed)))
 
     _write_report(target, rows, env_date, market, trend_date, unmatched,
-                  starts, margin_note)
+                  starts, margin_note, env_vetoed)
     return 0
 
 
 def _write_report(target, rows, env_date, market, trend_date, unmatched,
-                  starts=None, margin_note='') -> None:
+                  starts=None, margin_note='', env_vetoed=None) -> None:
     os.makedirs(REPORT_DIR, exist_ok=True)
     path = os.path.join(REPORT_DIR, 'rightside_{}.md'.format(target))
     lines = [
@@ -146,16 +159,30 @@ def _write_report(target, rows, env_date, market, trend_date, unmatched,
         lines.append('')
     for s in STATE_ORDER:
         group = [r for r in rows if r[3] == s]
-        if not group:
-            continue
-        lines += ['## {}（{} 只）'.format(s, len(group)), '',
-                  '| 代码 | 名称 | 申万二级 | 状态起点 | 辅助信号 | 关键说明 |',
-                  '|---|---|---|---|---|---|']
-        for code, name, sw2, _, note, aux in group:
-            st = (starts or {}).get(code, '-')
-            lines.append('| {} | {} | {} | {} | {} | {} |'.format(
-                code, name, sw2, st, aux or '-', note or '-'))
-        lines.append('')
+        if group:
+            lines += ['## {}（{} 只）'.format(s, len(group)), '',
+                      '| 代码 | 名称 | 申万二级 | 状态起点 | 辅助信号 | 关键说明 |',
+                      '|---|---|---|---|---|---|']
+            for code, name, sw2, _, note, aux in group:
+                st = (starts or {}).get(code, '-')
+                lines.append('| {} | {} | {} | {} | {} | {} |'.format(
+                    code, name, sw2, st, aux or '-', note or '-'))
+            lines.append('')
+        # 展示层分组：紧跟"价格达标(环境缺失)"之后，无论该组是否为空都输出
+        if s == '价格达标(环境缺失)' and env_vetoed:
+            lines += [
+                '## 板块环境未确认（{} 只）'.format(len(env_vetoed)), '',
+                '> 价格面弱档 5 关（不再创新低/箱体突破/20日线/MACD金叉/放量突破）全过，'
+                '仅板块宽度/拥挤度未达标。四态判定仍计入左侧（门槛未降），'
+                '环境修复后这批标的将第一批转入弱右侧观察。',
+                '',
+                '| 代码 | 名称 | 申万二级 | 未达标环境项 |',
+                '|---|---|---|---|',
+            ]
+            for code, name, sw2, note in env_vetoed:
+                lines.append('| {} | {} | {} | {} |'.format(
+                    code, name, sw2, note or '-'))
+            lines.append('')
     if unmatched:
         lines += ['## ⚠ 行业名称对不上（需在 rightside/name_map.py 补映射）', '']
         lines += ['- {}'.format(u) for u in sorted(unmatched)]

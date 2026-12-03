@@ -30,6 +30,7 @@ BASE_URL = 'https://raw.githubusercontent.com/dixinL/test1/main/'
 CDN_BASE = 'https://cdn.jsdelivr.net/gh/dixinL/test1@main/'  # raw 直连失败时的镜像回退
 ENV_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'env')
 LOOKBACK_DAYS = 30
+ENV_KEEP = 60             # env/ 保留的最新交易日数（快照已入库，防仓库膨胀）
 DOWNLOAD_TIMEOUT = 30
 
 # kind -> test1 仓库内路径模板
@@ -124,7 +125,33 @@ def fetch_env(conn, lookback: int = LOOKBACK_DAYS, refetch: bool = False) -> dic
             stats['downloaded'] += 1
     print('[envfetch] 交易日 {} 个 · 新下载 {} · 缓存命中 {} · 无文件 {} · 失败 {}'.format(
         len(dates), stats['downloaded'], stats['cached'], stats['missing'], stats['failed']))
+    _prune_env_dir()
     return stats
+
+
+def _prune_env_dir(keep: int = ENV_KEEP) -> int:
+    """修剪本地 env 缓存：env_/trend_ 各只保留最新 keep 个（快照入库后防膨胀）。
+
+    同日 missing 标记一并清理。返回删除文件数。"""
+    deleted = 0
+    for prefix, kind in (('env_', 'env'), ('trend_', 'trend')):
+        files = sorted(
+            f for f in os.listdir(ENV_DIR)
+            if f.startswith(prefix) and f.endswith('.csv'))
+        for f in files[:-keep] if len(files) > keep else []:
+            try:
+                os.remove(os.path.join(ENV_DIR, f))
+                marker = os.path.join(ENV_DIR, '.missing_{}_{}'.format(
+                    kind, f[len(prefix):-4]))
+                if os.path.exists(marker):
+                    os.remove(marker)
+                deleted += 1
+            except OSError:
+                pass
+    if deleted:
+        print('[envfetch] prune: 清除窗口外缓存 {} 个（保留最新 {} 个交易日）'.format(
+            deleted, keep))
+    return deleted
 
 
 def check_freshness(conn) -> bool:
