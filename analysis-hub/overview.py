@@ -182,15 +182,21 @@ def _rightside_section(target, lines):
         groups.setdefault(state, []).append(
             (code, name, sw2, st, close, spark, vspark, d_top, d_ma, aux, fails))
 
+    # 环境否决候选（提前加载：统计行与分组共用）
+    vetoed = states.load_vetoed(target)
+
     counts = ' · '.join('{} {}只'.format(s, len(groups[s]))
                         for s in STATE_ORDER if groups[s])
+    if vetoed:
+        counts += ' · 环境未确认 {}只'.format(len(vetoed))
     fresh = {s: [r for r in groups[s] if r[3].startswith(target[5:])]
              for s in ('确认右侧', '弱右侧')}
     lines += [
         '- 统计: {}'.format(counts),
         '- 今日新增: 确认右侧 {} 只 · 弱右侧 {} 只'.format(
             len(fresh['确认右侧']), len(fresh['弱右侧'])),
-        '- 详细报告: ../rightside/report/rightside_{}.md'.format(target),
+        '- 详细报告: ../rightside/report/rightside_{}.md'.format(
+            rightside_db.next_facing_date(target)),
         '',
     ]
     for s in ('确认右侧', '弱右侧'):
@@ -215,7 +221,6 @@ def _rightside_section(target, lines):
                       '```', '']
 
     # 板块环境未确认：价格面弱档全过、仅 E1/E2 未达标（run.py 持久化于 env_vetoed.csv）
-    vetoed = states.load_vetoed(target)
     if vetoed:
         vd = _collect_vetoed(target, vetoed)
         lines += ['### 板块环境未确认（{} 只）'.format(len(vetoed)), '',
@@ -244,10 +249,12 @@ SECTIONS = [
 
 def generate(target: str) -> str:
     os.makedirs(REPORT_DIR, exist_ok=True)
+    # 文件名采用面向日口径（判定基准日 +1，周末顺延；与 test1 combined_*.md 对齐）
+    facing = rightside_db.next_facing_date(target)
     lines = [
-        '# test2 工具总览 ({})'.format(target),
+        '# test2 工具总览 ({})'.format(facing),
         '',
-        '> 各工具判定口径见各自模块文档；本页为汇总视图，不构成投资建议。',
+        '> 数据基准日: {}（收盘后判定） | 各工具判定口径见各自模块文档；本页为汇总视图，不构成投资建议。'.format(target),
     ]
     lines = _market_section(target, lines)
     for _name, builder in SECTIONS:
@@ -255,7 +262,7 @@ def generate(target: str) -> str:
     lines += ['---', '',
               '*生成时间: {}*'.format(
                   datetime.now().strftime('%Y-%m-%d %H:%M'))]
-    path = os.path.join(REPORT_DIR, 'overview_{}.md'.format(target))
+    path = os.path.join(REPORT_DIR, 'overview_{}.md'.format(facing))
     with open(path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines))
     return path
@@ -264,7 +271,7 @@ def generate(target: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description='test2 工具总览')
     parser.add_argument('--date', type=str, default=None,
-                        help='总览日期 YYYY-MM-DD（默认取工具产物最新）')
+                        help='判定基准日 YYYY-MM-DD（默认取工具产物最新；文件名用面向日=基准日+1）')
     args = parser.parse_args()
 
     target = args.date or _latest_date()

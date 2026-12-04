@@ -135,11 +135,14 @@ def run_all(conn, target: str) -> int:
 def _write_report(target, rows, env_date, market, trend_date, unmatched,
                   starts=None, margin_note='', env_vetoed=None) -> None:
     os.makedirs(REPORT_DIR, exist_ok=True)
-    path = os.path.join(REPORT_DIR, 'rightside_{}.md'.format(target))
+    # 文件名采用面向日口径（判定基准日 +1，周末顺延；与 test1 combined_*.md 对齐）
+    facing = db.next_facing_date(target)
+    path = os.path.join(REPORT_DIR, 'rightside_{}.md'.format(facing))
     lines = [
-        '# 个股右侧区间判定 ({})'.format(target),
+        '# 个股右侧区间判定 ({})'.format(facing),
         '',
-        '> 判定口径: 左侧/震荡/弱右侧/确认右侧 四态（技术信号存在假突破，不构成投资建议）',
+        '> 判定基准日: {}（收盘后判定） | 判定口径: 左侧/震荡/弱右侧/确认右侧 四态'.format(target),
+        '> （技术信号存在假突破，不构成投资建议）',
         '> 环境: {} | 趋势快照: {}'.format(
             _env_note(env_date, target) if env_date else '无环境快照',
             trend_date or '无'),

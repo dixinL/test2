@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import csv
 import os
-from datetime import date as _date
+from datetime import date as _date, timedelta as _timedelta
 
 import leadersdb
 
@@ -43,6 +43,20 @@ def get_prev_trade_dates(conn, target: str, n: int) -> list[str]:
         'SELECT DISTINCT trade_date FROM daily WHERE trade_date <= ?'
         ' ORDER BY trade_date DESC LIMIT ?', (target, n)).fetchall()
     return sorted(r['trade_date'] for r in rows)
+
+
+def next_facing_date(target: str) -> str:
+    """面向日 = 判定基准日的下一个自然日（周末顺延到周一）。
+
+    报告文件名自 2026-12-04 起采用面向日口径（与 test1 combined_*.md 对齐）：
+    combined_12-04 与 overview_12-04 是同一批（12-03 收盘）数据的两种视角。
+    法定节假日无法在此推算，报告头部同时注明判定基准日。"""
+    d = _date.fromisoformat(target) + _timedelta(days=1)
+    if d.weekday() == 5:      # 周六 → 顺延到周一
+        d += _timedelta(days=2)
+    elif d.weekday() == 6:    # 周日 → 顺延到周一
+        d += _timedelta(days=1)
+    return d.isoformat()
 
 
 def load_leaders(conn) -> list[dict]:

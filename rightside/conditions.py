@@ -19,7 +19,13 @@ PULLBACK_DAYS = 20        # P2强: 突破回看窗口
 VOL_BREAK_RATIO = 1.5     # V1弱: 突破日量 / 箱体期均量
 VOL_HEALTHY_RATIO = 1.2   # V1强: 近 20 日上涨日均量 / 下跌日均量
 VOL_HEALTHY_DAYS = 20
+LOW_VOL_PCT_MAX = 1.4     # 低波动判定: 近20日日均|pct_chg| < 1.4（pct_chg 百分数口径，
+                          # 银行/高股息慢牛型，突破天然不放量——V1/V1S 降档）
+VOL_BREAK_RATIO_LOW = 1.2    # V1弱: 低波动股的突破量能阈值
+VOL_HEALTHY_RATIO_LOW = 1.0  # V1强: 低波动股的涨跌量比阈值
 MA60_ABOVE_DAYS = 5       # M1强: 收盘站上 MA60 连续 N 日
+MA60_LONG_DAYS = 20       # M1强: "长期站上MA60"等效分支的连续天数（配合MA60不降；
+                          # 长期强者走不出三态形态事件，2026-12-04 增补）
 MACD_CROSS_DAYS = 30      # M2弱: MACD 金叉回看窗口（不限 0 轴位置）
 SWING_LOW_DAYS = 20       # P1强: 摆动低点抬升回看窗口
 E1_WIDTH_MIN = 30         # E1弱: 板块宽度下限
@@ -38,6 +44,19 @@ X_AMP_MAX = 0.15         # X3: 近 N 日最高/最低振幅上限
 def _c(v):
     """bool/None -> 输出符号。"""
     return {True: '✅', False: '❌', None: '❓'}.get(v, '❓')
+
+
+def _is_low_vol(ctx: dict, i: int) -> bool:
+    """近 20 日日均 |pct_chg| < LOW_VOL_PCT_MAX 判为低波动（慢牛型，突破天然不放量）。
+
+    数据不足或达到样本下限以下时按非低波动处理（False）。"""
+    pct = ctx.get('pct')
+    if not pct or i + 1 < 20:
+        return False
+    vals = [abs(pct[k]) for k in range(i - 19, i + 1) if pct[k] is not None]
+    if len(vals) < 15:
+        return False
+    return sum(vals) / len(vals) < LOW_VOL_PCT_MAX
 
 
 def evaluate(ctx: dict) -> dict[str, dict]:
@@ -101,13 +120,15 @@ def evaluate(ctx: dict) -> dict[str, dict]:
                        'detail': '突破日 {}，现收 {:.2f} ≥ 上沿 {:.2f}({}日)，站稳'.format(
                            ctx['dates'][b], close[i], top_b, BOX_WINDOW),
                        'tier': 'weak'}
-            # V1弱：该突破日量能 ≥ VOL_BREAK_RATIO × 其前箱体期均量
+            # V1弱：该突破日量能 ≥ 阈值 × 其前箱体期均量（低波动股降档）
             if all(v is not None for v in vol[b - BOX_WINDOW:b]) and vol[b]:
                 box_vol_avg = sum(vol[b - BOX_WINDOW:b]) / BOX_WINDOW
                 ratio = vol[b] / box_vol_avg if box_vol_avg else 0
-                r['V1'] = {'ok': ratio >= VOL_BREAK_RATIO,
-                           'detail': '突破日量/箱体均量 = {:.2f} (≥{:.1f})'.format(
-                               ratio, VOL_BREAK_RATIO), 'tier': 'weak'}
+                is_low = _is_low_vol(ctx, i)
+                thr = VOL_BREAK_RATIO_LOW if is_low else VOL_BREAK_RATIO
+                r['V1'] = {'ok': ratio >= thr,
+                           'detail': '突破日量/箱体均量 = {:.2f} (≥{:.1f}{})'.format(
+                               ratio, thr, ' 低波动档' if is_low else ''), 'tier': 'weak'}
             else:
                 r['V1'] = {'ok': None, 'detail': '箱体期量能缺失', 'tier': 'weak'}
         else:
@@ -149,11 +170,16 @@ def evaluate(ctx: dict) -> dict[str, dict]:
             k -= 1
         states = [ind.ma_state(ma60, j) for j in range(max(0, i - 29), i + 1)]
         pattern = ind.has_pattern_down_flat_up(states)
-        ok_s = pattern and above_days >= MA60_ABOVE_DAYS
+        # "或"分支：长期站上 MA60 且 MA60 不降——长期强者（银行慢牛型）走不出
+        # "下→平→上"形态事件，用持续站上等效确认（2026-12-04 增补）
+        long_ok = (above_days >= MA60_LONG_DAYS and i >= 5
+                   and ma60[i - 5] is not None and ma60[i] >= ma60[i - 5])
+        ok_s = (pattern and above_days >= MA60_ABOVE_DAYS) or long_ok
         r['M1S'] = {'ok': ok_s,
-                    'detail': '60日线三态{}，站上MA60连续{}日(≥{})'.format(
+                    'detail': '60日线三态{}，站上MA60连续{}日(≥{}){}'.format(
                         '已现 下→平→上' if pattern else '未现', above_days,
-                        MA60_ABOVE_DAYS),
+                        MA60_ABOVE_DAYS,
+                        '；长期站上分支{}'.format('✓' if long_ok else '✗')),
                     'tier': 'strong'}
 
     # ---------- M2 MACD 金叉（不限 0 轴位置） ----------
@@ -179,9 +205,12 @@ def evaluate(ctx: dict) -> dict[str, dict]:
                 if pct[k] is not None and pct[k] < 0 and vol[k]]
         if up_v and dn_v:
             ratio = (sum(up_v) / len(up_v)) / (sum(dn_v) / len(dn_v))
-            r['V1S'] = {'ok': ratio >= VOL_HEALTHY_RATIO,
-                        'detail': '近{}日 上涨日均量/下跌日均量 = {:.2f} (≥{:.1f})'.format(
-                            VOL_HEALTHY_DAYS, ratio, VOL_HEALTHY_RATIO),
+            is_low = _is_low_vol(ctx, i)
+            thr = VOL_HEALTHY_RATIO_LOW if is_low else VOL_HEALTHY_RATIO
+            r['V1S'] = {'ok': ratio >= thr,
+                        'detail': '近{}日 上涨日均量/下跌日均量 = {:.2f} (≥{:.1f}{})'.format(
+                            VOL_HEALTHY_DAYS, ratio, thr,
+                            ' 低波动档' if is_low else ''),
                         'tier': 'strong'}
         else:
             r['V1S'] = {'ok': None, 'detail': '上涨/下跌样本不足', 'tier': 'strong'}

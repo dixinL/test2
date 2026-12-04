@@ -48,8 +48,21 @@ def _latest():
 
 
 def find_report_by_date(target_date):
-    path = os.path.join(REPORT_DIR, "{}{}.md".format(REPORT_PREFIX, target_date))
-    return path if os.path.exists(path) else None
+    """target_date 为判定基准日；文件名兼容两种口径：
+    面向日（2026-12-04 起 = 基准日+1）优先，回退数据日（旧口径）。"""
+    from datetime import date as _d, timedelta as _td
+    candidates = []
+    try:
+        candidates.append("{}{}.md".format(
+            REPORT_PREFIX, (_d.fromisoformat(target_date) + _td(days=1)).isoformat()))
+    except ValueError:
+        pass
+    candidates.append("{}{}.md".format(REPORT_PREFIX, target_date))
+    for name in candidates:
+        path = os.path.join(REPORT_DIR, name)
+        if os.path.exists(path):
+            return path
+    return None
 
 
 def extract_date_from_filename(filepath):

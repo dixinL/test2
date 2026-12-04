@@ -21,11 +21,14 @@ sys.path.insert(0, BASE_DIR)
 import wxpusher_notify  # noqa: E402
 
 
-def run_notify(target=None):
-    """推送总览；未配置密钥时 wxpusher_notify 以非零码退出，仅告警。"""
+def run_notify(report_path=None, target_date=None):
+    """推送总览；优先按文件路径推送，notify-only 模式按判定基准日查找。
+    未配置密钥时 wxpusher_notify 以非零码退出，仅告警。"""
     argv = ['wxpusher_notify.py']
-    if target:
-        argv += ['--date', target]
+    if report_path:
+        argv.append(report_path)
+    elif target_date:
+        argv += ['--date', target_date]
     sys.argv = argv
     try:
         wxpusher_notify.main()
@@ -39,10 +42,10 @@ def generate_overview(target=None):
     t = target or overview._latest_date()
     if not t:
         print('[hub] [ERROR] 无工具产物，请先运行 rightside/run.py')
-        return None
+        return None, None
     path = overview.generate(t)
     print('[hub] 总览已生成: {}'.format(path))
-    return t
+    return t, path
 
 
 def main(argv):
@@ -55,17 +58,17 @@ def main(argv):
     notify_only = '--notify-only' in argv
 
     if notify_only:
-        run_notify(date)
+        run_notify(target_date=date)
         return 0
 
     no_notify = '--no-notify' in argv
 
-    target = generate_overview(date)
+    target, path = generate_overview(date)
     if not target:
         return 1
 
     if not no_notify:
-        run_notify(target)
+        run_notify(report_path=path)
     else:
         print('[hub] 跳过 WxPusher 推送 (--no-notify)')
 
